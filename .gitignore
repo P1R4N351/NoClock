@@ -8,3 +8,5 @@ noclock_verify_asan
 *.bin
 __pycache__/
 *.pyc
+*.dSYM/
+._*
