@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* NoClock v1.0.0: Host verification CLI for independent NumPy cross-validation. */
+/* NoClock: Host verification CLI for independent NumPy cross-validation. */
 #include "noclock.h"
 
 #include <stdio.h>
@@ -29,12 +29,15 @@ static int cmd_obs(int argc, char **argv)
 	(void)fclose(fp);
 	if (got < 84000U) { free(iq40); free(ws); return 4; }
 	noclock_ws_init(ws);
-	noclock_lte_obs_t obs;
+	noclock_lte_obs_t obs = { 0 };
 	(void)noclock_lte_obs_40m(ws, iq40, (int)(got / 2U), &cell, sf, lead, &obs);
-	printf("{\"ok\":%s,\"sym0_pos_40m\":%.6f,\"cfo_hz\":%.4f,\"rs_sinr_db\":%.3f,"
-	       "\"crs_coh\":%.5f,\"cir_peak_ratio\":%.2f}\n",
-	       obs.ok ? "true" : "false", obs.sym0_pos_40m, (double)obs.cfo_hz,
-	       (double)obs.rs_sinr_db, (double)obs.crs_coh, (double)obs.cir_peak_ratio);
+	char cfo_text[32] = "null";
+	if (obs.rf_valid) (void)snprintf(cfo_text, sizeof(cfo_text), "%.4f", (double)obs.cfo_hz);
+	printf("{\"ok\":%s,\"rf_valid\":%s,\"sym0_pos_40m\":%.6f,\"cfo_hz\":%s,"
+	       "\"rs_sinr_db\":%.3f,\"crs_coh\":%.5f,\"cir_peak_ratio\":%.2f}\n",
+	       obs.ok ? "true" : "false", obs.rf_valid ? "true" : "false",
+	       obs.sym0_pos_40m, cfo_text, (double)obs.rs_sinr_db,
+	       (double)obs.crs_coh, (double)obs.cir_peak_ratio);
 	free(iq40);
 	free(ws);
 	return 0;
@@ -68,9 +71,10 @@ static int cmd_metro(int argc, char **argv)
 	(void)noclock_metro_compute(ws->x_s, ws->valid, ws->y_rf_ppb, ws->rf_valid,
 				    n_slots, t0_s, &res);
 	char json[4096];
-	(void)noclock_format_dwell_json(&res, json, (int)sizeof(json));
-	printf("%s\n", json);
+	const int result = noclock_format_dwell_json(&res, json, (int)sizeof(json));
 	free(ws);
+	if (result < 0) return 5;
+	puts(json);
 	return 0;
 }
 
@@ -106,8 +110,8 @@ static int cmd_forensics(int argc, char **argv)
 	(void)fclose(fp);
 	noclock_forensics_finalize(&f);
 	char json[4096];
-	(void)noclock_format_forensics_json(&f, json, (int)sizeof(json));
-	printf("%s\n", json);
+	if (noclock_format_forensics_json(&f, json, (int)sizeof(json)) < 0) return 5;
+	puts(json);
 	return 0;
 }
 

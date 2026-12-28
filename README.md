@@ -1,15 +1,16 @@
-# NoClock v1.0.0
+# NoClock v1.0.1
 
-Receive-only **Cellular Stratum-1 Clock Discipline, Overlapping ADEV/HDEV/MDEV/TDEV Metrology & Bracketed Multi-Band Base-Station Clock Forensics** for a bare **$5 ESP32-S3** using only its internal PCB antenna — no GPS receiver, no external oscillator, no SDR dongle, no cellular modem.
+NoClock measures cellular frame timing and carrier frequency with the internal antenna of an ESP32-S3. It reports overlapping ADEV and HDEV, masked MDEV and TDEV, relative cross-band comparisons, and Kalman prediction and holdover errors against cellular-derived phase.
 
-By simultaneously extracting **40 MS/s subframe arrival timing** (2-symbol `l=0, 7` 2048-pt Hann-windowed CIR peak with parabolic interpolation, `5.425 ns` bin spacing) and **0.5 ms Port-0 CRS carrier frequency** (deadband-free differential estimator with continuous frame-to-frame unwrapping past the `±1000 Hz` Nyquist limit) from live GPSDO-locked LTE macro carriers, NoClock turns a free-running 40 MHz ESP32-S3 crystal into a disciplined frequency/timing reference and cross-checks base-station frame-vs-RF clock coherence to **1–2 parts per billion (ppb)** across bands.
+- The receiver uses two LTE port-0 CRS symbols for timing and fine carrier frequency. Cyclic-prefix phase selects the correct 2 kHz branch within the receiver's residual acquisition range. Timing remains usable when the receiver cannot confirm a carrier estimate.
+- Forensics requires two chronological LTE measurements matching carrier, PCI, bandwidth, antenna-port count and duplex mode. Results indicate relative coherence, and observations outside the reference time span are marked `extrapolated`. Independent UTC-traceable measurements would be needed to verify absolute accuracy or a Stratum-1 clock.
+- The MDEV/TDEV kernel averages the available second differences in windows with at least 80% coverage. `nm_partial` counts contributing windows with incomplete kernels. Values with insufficient support or nonfinite values are serialized as `null`.
+- The NR summary counts attempted captures and includes MIB-valid samples matching the first accepted PCI. `n_tries` is the actual attempt count, including misses and mismatches. PCI is scoped to this receiver run.
+- JSON includes frequency, PCI, relative timing, and measurement statistics. Receive-only enforcement checks the linked ESP32-S3 ELF.
 
-- **License:** AGPL-3.0-or-later (`LICENSE`)
-- **Receive-only enforcement:** `firmware/no_tx.cmake` verified on the linked Xtensa ELF (`PASS`)
-- **Engineering discipline:** Pure C11, NASA Power-of-Ten (`<= 60` lines/fn, bounded `for` loops, zero `while`, zero heap in `src/`, `0 B` static `.data`/`.bss` on both host and Xtensa), `-Wall -Wextra -Werror` (`-Wconversion` on all `noclock_*` units), ASan/UBSan clean
-- **Zero-PII:** Never parses, stores, or emits PLMN, TAC, CellID, IMSI, RNTI, MAC, SSID, BSSID, or location data
+## Archived v1.0.0 measurements
 
----
+The results below describe the original release and its historical JSON format. They have not been regenerated with v1.0.1.
 
 ## Live Bare `M5StickS3` Results (ESP32-S3 PCB Antenna, `data/noclock_v1.0.0_live.json`)
 
@@ -62,9 +63,9 @@ Candid observation: the 3-state constant-drift model beats the 2-state model dur
 | NR | `2120.450 MHz` | 5G NR SSB (`n66`) | 8 / 16 | 12.86 | 22.11 | — | `-3997.13 ± 1.90` | — | — | **`+369.24`** | `RF_CARRIER_OFFSET` |
 
 Key findings:
-- **Frame-vs-RF self-consistency across all 5 LTE runs:** **`1.00–1.78 ppb`** (`max_lte_self_err_ppb = 1.783 ppb`) — confirming that all four LTE carriers derive both symbol timing and RF carrier from a shared Stratum-1 GPSDO reference with zero sign or PLL-residual bias.
-- **Residual `d_frame` bow (`28.19, 25.82, 19.57 ppb`):** purely the concave exponential settling of the ESP32-S3 crystal (`-17.5 -> -10.0 -> -9.0 -> -6.0 ppb/s`) bowing relative to the straight-line `A1–A2` bracket (`-10.63 ppb/s` over `16.14 s`).
-- **5G NR `2120.450 MHz` (`n66`) carrier offset:** `8 / 16` timed even-SFN `SF 0` MIB-valid captures detect a **`+369.24 ppb` (`+783 Hz`)** carrier offset relative to the `A1–A2` linear extrapolation (or **`+383 ppb` / `+812 Hz`** relative to the local `-6.0 ppb/s` tangent at `t = 22.1 s`), independently corroborating the `~+0.40 ppm` carrier offset observed in `NoDSS`.
+- **Frame-vs-RF self-consistency across all 5 LTE runs:** **`1.00–1.78 ppb`** (`max_lte_self_err_ppb = 1.783 ppb`) across four LTE carriers. This is a relative comparison of frame and carrier estimates.
+- **Residual `d_frame` bow (`28.19, 25.82, 19.57 ppb`):** consistent with concave settling of the ESP32-S3 crystal (`-17.5 -> -10.0 -> -9.0 -> -6.0 ppb/s`) bowing relative to the straight-line `A1–A2` bracket (`-10.63 ppb/s` over `16.14 s`).
+- **5G NR `2120.450 MHz` (`n66`) carrier offset:** `8 / 16` timed even-SFN `SF 0` MIB-valid captures detect a **`+369.24 ppb` (`+783 Hz`)** carrier offset relative to the `A1–A2` linear extrapolation (or **`+383 ppb` / `+812 Hz`** relative to the local `-6.0 ppb/s` tangent at `t = 22.1 s`), consistent with the offset seen in `NoDSS`. The legacy attempt count reports the configured budget. The estimate extrapolates the LTE bracket by 3.09 s.
 
 ### Note from Live Run #1 (Engineering Lesson Retained)
 In initial Run #1 (`-Os`, 4-symbol `l=0,4,7,11` path, `T₀ = 0.05 s`), per-slot DSP ran at `~350 ms` (only `168/1200` slots captured) and frozen `corr_ppb` let residual CFO cross the `0.5 ms` `±1000 Hz` Nyquist boundary mid-dwell (`+943.4 ppb` wrap jump, mean `+595.7 ppb`). Switching to the 2-symbol `l=0,7` path + `-O2` (`~91.8 ms/slot`), `T₀ = 0.10 s`, and continuous independent `cfo_track` raised yield to **`91.17%`** and dropped `max_lte_self_err_ppb` to **`1.783 ppb`**.
@@ -76,11 +77,11 @@ In initial Run #1 (`-Os`, 4-symbol `l=0,4,7,11` path, `T₀ = 0.05 s`), per-slot
 `tests/independent_clock_ref.py` shares **zero** synthesizer or estimator code with the C library. Passing output under both `-O2 -Wall -Wextra -Werror -Wconversion` and `-fsanitize=address,undefined`:
 
 - `P10_FN_LEN_CHECK bad=0 while=0 alloc=0`, `app_main P10 bad=0 while=0`, `STATIC_DATA_BSS_COUNT 0` (host & Xtensa)
-- **NIST SP 1065 stability models:** exact match (`< 1e-9` rel err on `ADEV`/`HDEV`/`MDEV`, `< 1e-6` on rounded JSON `TDEV`) across pure quadratic drift (`HDEV < 1e-18`), White PM (`MDEV` slope within `[-1.7, -1.3]`), White FM, Random Walk FM, White PM + linear drift, and 5% random dropouts
+- **Stability models:** exact match against fixed-kernel formulas on complete series and the documented masked kernel on gapped series (`< 1e-9` rel err on `ADEV`/`HDEV`/`MDEV`, `< 1e-6` on rounded JSON `TDEV`) across pure quadratic drift (`HDEV < 1e-18`), White PM (`MDEV` slope within `[-1.7, -1.3]`), White FM, Random Walk FM, White PM + linear drift, and 5% random dropouts
 - **Independent 40 MS/s LTE frame timing & CFO:** `0.00–0.08 ns` timing error, `0.39–2.61 Hz` CFO error (including `+3.7 Hz`, confirming no deadband); 10-frame `-3000 ppb` ramp recovered `y_time = -3000.08 ppb` vs `y_rf = -3000.15 ppb`
-- **Continuous CFO-drift tracking (`+300 Hz -> +1800 Hz`):** `< 3 Hz` error across the `+1000 Hz` `0.5 ms` Nyquist boundary with zero wrapping
+- **Carrier tracking and recovery:** error below 3 Hz across both signs of the ±1000 Hz phase-wrap boundary, including the ±950 Hz regression and cold reacquisition with a stale prior. The timing-only fixture rejects an inconsistent carrier estimate.
 - **3-state Kalman + 20 s holdover (linear `+15 ppb/s` drift):** `raw = -150,031 ns`, `innov_rms = 9.74 ns`, `drift = 15.02 ppb/s`, `ho_2s = 3,010 ns`, `ho_3s = 36.3 ns` (`83×` improvement)
-- **Bracketed multi-band forensics:** `4/4` locked LTE + `+390 ppb` NR `RF_CARRIER_OFFSET` + synthetic `+150 ppb` rogue `FRAME_CLOCK_OFFSET` detected with `0` false positives
+- **Bracketed multi-band forensics:** four coherent LTE carriers, a +390 ppb NR offset, and a +150 ppb frame-offset fixture. Missing, mismatched, and nonchronological anchors produce `UNBRACKETED`.
 
 ---
 

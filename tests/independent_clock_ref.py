@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Independent Python/NumPy cross-validation suite for NoClock v1.0.0.
+"""Independent Python/NumPy cross-validation suite for NoClock.
 Zero shared C synthesizer or estimator code."""
 import argparse
 import json
@@ -89,7 +89,10 @@ def test_stability_models(bin_path: str, tmpdir: Path):
         expected_adev = abs(drift) * tau / math.sqrt(2.0)
         rel_err = abs(tp["adev"] - expected_adev) / expected_adev
         assert rel_err < 1e-9, (tp, expected_adev, rel_err)
-        assert tp["hdev"] < 1e-18, ("HDEV not drift-immune", tp)
+        if tp["nh"] >= 2:
+            assert tp["hdev"] < 1e-18, ("HDEV not drift-immune", tp)
+        else:
+            assert tp["hdev"] is None, tp
 
     # 1b. White PM, White FM, Random Walk FM, White PM + Drift, and 5% dropouts
     wpm = rng.normal(0.0, 10.0e-9, size=n)
@@ -112,6 +115,10 @@ def test_stability_models(bin_path: str, tmpdir: Path):
         for tp in res["taus"]:
             ra, rh, rm, rt, na, nh, nm = np_stability(x_arr, v_arr, t0, tp["m"])
             assert tp["na"] == na and tp["nh"] == nh and tp["nm"] == nm
+            if nm < 2:
+                assert tp["mdev"] is None and tp["tdev_ns"] is None, (label, tp)
+            if nh < 2:
+                assert tp["hdev"] is None, (label, tp)
             if na >= 2 and ra > 0:
                 assert abs(tp["adev"] - ra) / ra < 1e-9, (label, tp, ra)
             if nh >= 2 and rh > 0:
@@ -125,11 +132,15 @@ def test_stability_models(bin_path: str, tmpdir: Path):
             slope = math.log10(m_mid / m0) / math.log10(16.0)
             assert -1.7 < slope < -1.3, ("WPM MDEV slope", slope)
         if label == "WPM+Drift":
-            tp_hi = res["taus"][-1]
+            tp_hi = next(tp for tp in reversed(res["taus"]) if tp["hdev"] is not None)
             assert tp_hi["hdev"] < 0.1 * tp_hi["adev"], ("HDEV should suppress drift", tp_hi)
     # Gap accuracy check vs gapless
     r_full = run_metro(bin_path, tmpdir, wpm_drift, valid, t0)
     r_gap = run_metro(bin_path, tmpdir, wpm_drift, v_gap, t0)
+    assert r_gap["mdev_method"] == "masked_80pct", r_gap
+    assert any(tp["nm_partial"] > 0 for tp in r_gap["taus"]), r_gap
+    assert all(tp["nm_partial"] == 0 for tp in r_full["taus"]), r_full
+    assert r_gap["n_rf_valid"] == 0 and r_gap["y_rf_ppb"] is None, r_gap
     for a, b in zip(r_full["taus"][:6], r_gap["taus"][:6]):
         assert abs(a["adev"] - b["adev"]) / a["adev"] < 0.15, (a, b)
         assert abs(a["hdev"] - b["hdev"]) / a["hdev"] < 0.15, (a, b)
@@ -283,6 +294,33 @@ def test_lte_obs(bin_path: str, tmpdir: Path):
     print("PASS test_cfo_drift_tracking (+300 Hz -> +1800 Hz, zero +1000 Hz wrap)")
 
 
+def test_cfo_capture_boundaries(bin_path: str, tmpdir: Path):
+    p = tmpdir / "cfo-boundary.iq"
+
+    def observe(iq, seed):
+        iq.tofile(p)
+        args = [bin_path, "--obs", str(p), "156", "100", "4", "0", "2000.0", str(seed)]
+        return json.loads(subprocess.check_output(args, text=True))
+
+    for cfo in (-3500.0, -2050.0, -1050.0, -1000.0, -950.0, 950.0, 1000.0, 1050.0, 2050.0, 3500.0):
+        iq = synth_lte_sf_40m(156, 100, 0, 2000.37, cfo, 28, np.random.default_rng(456))
+        result = observe(iq, 0.0)
+        assert result["ok"] and result["rf_valid"], (cfo, result)
+        assert abs(result["cfo_hz"] - cfo) < 3, (cfo, result)
+        assert abs(result["sym0_pos_40m"] - 2000.37) < 0.12, (cfo, result)
+
+    # Impose an inconsistent CP phase without moving or changing the pilot-bearing FFT windows.
+    iq = synth_lte_sf_40m(156, 100, 0, 2000.37, 120, 28, np.random.default_rng(456)).reshape(-1, 2)
+    for start, length in ((208, 208), (3063, 188), (5917, 188), (8771, 188)):
+        prefix = iq[2000 + start - length:2000 + start]
+        rotated = (prefix[:, 0] + 1j * prefix[:, 1]) * np.exp(0.28j)
+        prefix[:] = np.round(np.column_stack((rotated.real, rotated.imag)))
+    result = observe(iq, 0.0)
+    assert result["ok"] and not result["rf_valid"] and result["cfo_hz"] is None, result
+    assert abs(result["sym0_pos_40m"] - 2000.37) < 0.12, result
+    print("PASS test_cfo_capture_boundaries (both signs, stale seed, timing-only on ambiguous RF)")
+
+
 def test_kalman_holdover(bin_path: str, tmpdir: Path):
     rng = np.random.default_rng(7)
     n, t0 = 1200, 0.05
@@ -331,8 +369,10 @@ def test_forensics(bin_path: str, tmpdir: Path):
     ra = run_forensics(bin_path, tmpdir, rows_a)
     assert ra["ok"] and ra["max_lte_frame_err_ppb"] < 5.0, ra
     for b in ra["bands"][:5]:
-        assert b["verdict"] == "STRATUM1_LOCKED", b
+        assert b["verdict"] == "RELATIVE_COHERENT", b
     nr = ra["bands"][5]
+    assert nr["reference"] == "extrapolated", nr
+    assert nr["y_time_ppb"] is None and nr["d_frame_ppb"] is None, nr
     assert nr["verdict"] == "RF_CARRIER_OFFSET" and abs(nr["d_rf_ppb"] - 390.0) < 2.0, nr
 
     # Test B: rogue +150 ppb frame clock on 2605.0 MHz
@@ -343,7 +383,26 @@ def test_forensics(bin_path: str, tmpdir: Path):
     rb = run_forensics(bin_path, tmpdir, rows_b)
     assert rb["bands"][2]["verdict"] == "FRAME_CLOCK_OFFSET", rb["bands"][2]
     for idx in (0, 1, 3, 4):
-        assert rb["bands"][idx]["verdict"] == "STRATUM1_LOCKED", rb["bands"][idx]
+        assert rb["bands"][idx]["verdict"] == "RELATIVE_COHERENT", rb["bands"][idx]
+    # Missing, different-PCI, and nonchronological A2 cannot establish a bracket.
+    bad_pci = list(rows_a[4])
+    bad_pci[4] += 1
+    bad_time = list(rows_a[4])
+    bad_time[10] = -1.0
+    for rows in (rows_a[:4], rows_a[:4] + [bad_pci], rows_a[:4] + [bad_time]):
+        result = run_forensics(bin_path, tmpdir, rows)
+        assert not result["ok"] and result["a2"] == -1, result
+        assert result["anchor_drift_ppb_s"] is None and result["max_lte_frame_err_ppb"] is None, result
+        for band in result["bands"]:
+            assert band["ok"] and band["verdict"] == "UNBRACKETED", band
+            assert band["reference"] == "unavailable" and band["d_rf_ppb"] is None, band
+    # NaN and infinity are serialized as null.
+    bad_numeric = list(rows_a[5])
+    bad_numeric[3] = float("inf")
+    bad_numeric[13] = float("nan")
+    numeric_res = run_forensics(bin_path, tmpdir, rows_a[:5] + [bad_numeric])
+    last = numeric_res["bands"][-1]
+    assert last["off_hz"] is None and last["sinr_db"] is None, last
     print("PASS test_forensics (4/4 locked LTE + NR +390ppb + rogue +150ppb frame clock)")
 
 
@@ -355,6 +414,7 @@ def main():
         tmp = Path(td)
         test_stability_models(args.bin, tmp)
         test_lte_obs(args.bin, tmp)
+        test_cfo_capture_boundaries(args.bin, tmp)
         test_kalman_holdover(args.bin, tmp)
         test_forensics(args.bin, tmp)
     print(f"ALL INDEPENDENT CHECKS PASSED for {args.bin}")

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* NoClock v1.0.0: Receive-only ESP32-S3 Cellular Stratum-1 Clock Discipline,
+/* NoClock: Receive-only ESP32-S3 Cellular Clock Measurement,
  * Overlapping ADEV/HDEV/MDEV/TDEV Metrology & Multi-Band Clock Forensics.
  * Zero heap in src/, 0 B static .data/.bss, zero PII. */
 #ifndef NOCLOCK_H
@@ -12,7 +12,7 @@ extern "C" {
 #endif
 
 #define NOCLOCK_RX_ONLY   1
-#define NOCLOCK_VERSION   "1.0.0"
+#define NOCLOCK_VERSION   "1.0.1"
 #define NOCLOCK_MAX_PTS   1200
 #define NOCLOCK_MAX_TAUS  10
 #define NOCLOCK_MAX_BANDS 8
@@ -20,13 +20,15 @@ extern "C" {
 
 typedef enum {
 	NOCLOCK_VERDICT_INVALID            = 0,
-	NOCLOCK_VERDICT_STRATUM1_LOCKED    = 1,
+	NOCLOCK_VERDICT_RELATIVE_COHERENT    = 1,
 	NOCLOCK_VERDICT_RF_CARRIER_OFFSET  = 2,
-	NOCLOCK_VERDICT_FRAME_CLOCK_OFFSET = 3
+	NOCLOCK_VERDICT_FRAME_CLOCK_OFFSET = 3,
+	NOCLOCK_VERDICT_UNBRACKETED = 4
 } noclock_verdict_t;
 
 typedef struct {
 	bool   ok;
+	bool   rf_valid;
 	int    sf;
 	int    nprb;
 	double sym0_pos_40m;
@@ -46,6 +48,7 @@ typedef struct {
 	int    n_adev;
 	int    n_hdev;
 	int    n_mdev;
+	int    n_mdev_partial;
 } noclock_tau_pt_t;
 
 typedef struct {
@@ -83,6 +86,7 @@ typedef struct {
 	double           t0_step_s;
 	int              n_slots;
 	int              n_valid;
+	int              n_rf_valid;
 	float            valid_pct;
 	float            mean_sinr_db;
 	double           mean_y_time_ppb;
@@ -96,6 +100,7 @@ typedef struct {
 typedef struct {
 	bool     ok;
 	bool     is_nr;
+	bool     reference_extrapolated;
 	uint32_t carrier_khz;
 	float    nr_off_hz;
 	int      pci;
@@ -149,6 +154,7 @@ double noclock_y_rf_ppb(uint32_t carrier_khz, double offset_hz,
 int    noclock_metro_compute(const double *x_s, const uint8_t *valid,
 			     const double *y_rf_ppb, const uint8_t *rf_valid,
 			     int n_slots, double t0_s, noclock_dwell_res_t *res);
+bool   noclock_nr_record_attempt(noclock_band_t *band, int mib_pci);
 void   noclock_forensics_finalize(noclock_forensics_t *f);
 int    noclock_format_dwell_json(const noclock_dwell_res_t *r, char *buf, int max_len);
 int    noclock_format_forensics_json(const noclock_forensics_t *f, char *buf, int max_len);

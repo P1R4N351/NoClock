@@ -27,7 +27,13 @@ noclock_verify: $(OBJS) $(CLI)
 noclock_verify_asan: $(SRC) $(CLI)
 	$(CC) $(ASAN_CF) -o $@ $(CLI) $(SRC) -lm
 
-check: all
+noclock_unit: tests/noclock_unit.c src/noclock_metro.c include/noclock.h
+	$(CC) $(NC_CF) -o $@ tests/noclock_unit.c src/noclock_metro.c -lm
+
+noclock_unit_asan: tests/noclock_unit.c src/noclock_metro.c include/noclock.h
+	$(CC) $(ASAN_CF) -o $@ tests/noclock_unit.c src/noclock_metro.c -lm
+
+check: all noclock_unit noclock_unit_asan
 	@python3 -c 'import re, sys; files=["src/noclock_lte.c","src/noclock_metro.c","tools/noclock_verify.c"]; bad=0; wh=0; al=0; \
 	[ (lambda txt,f: None)(open(f).read(), f) for f in files ]; \
 	print("P10 check:"); \
@@ -38,5 +44,8 @@ check: all
 	python3 tests/independent_clock_ref.py --bin ./noclock_verify
 	python3 tests/independent_clock_ref.py --bin ./noclock_verify_asan
 
+	./noclock_unit
+	./noclock_unit_asan
+
 clean:
-	rm -f $(OBJS) noclock_verify noclock_verify_asan
+	rm -f $(OBJS) noclock_verify noclock_verify_asan noclock_unit noclock_unit_asan

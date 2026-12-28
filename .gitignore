@@ -10,3 +10,6 @@ __pycache__/
 *.pyc
 *.dSYM/
 ._*
+
+/noclock_unit
+/noclock_unit_asan

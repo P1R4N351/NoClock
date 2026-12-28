@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* NoClock v1.0.0: Standalone bare ESP32-S3 receive-only Cellular Stratum-1
+/* NoClock: Standalone bare ESP32-S3 receive-only cellular
  * Clock Discipline, Overlapping ADEV/HDEV/MDEV/TDEV Metrology & Bracketed
  * Multi-Band Base-Station Clock Forensics. */
 #include <math.h>
@@ -178,6 +178,12 @@ static bool lock_lte(app_ctx_t *ctx, uint32_t f_khz, novsa_cell_t *cell_out,
 	return false;
 }
 
+static float track_cfo(float prior, float measured)
+{
+	/* A cyclic-prefix-confirmed branch change becomes the next seed immediately. */
+	return fabsf(measured - prior) < 500.0f ? 0.6f * prior + 0.4f * measured : measured;
+}
+
 static int probe_gain_40m(app_ctx_t *ctx, const novsa_cell_t *cell,
 			  uint64_t sf0_cyc, uint64_t fcyc, uint32_t f_khz,
 			  int32_t *lo_res_out, float *cfo_init_out)
@@ -199,7 +205,7 @@ static int probe_gain_40m(app_ctx_t *ctx, const novsa_cell_t *cell,
 		novsa_cell_t adj = *cell; adj.cfo_hz = cfo_est;
 		noclock_lte_obs_t obs;
 		if (noclock_lte_obs_40m(ctx->ws, ctx->iq40, (int)ESP_SDR_RX_SPAN_MAX,
-					&adj, 0, lead_40m, &obs) == 0) {
+					&adj, 0, lead_40m, &obs) == 0 && obs.rf_valid) {
 			cfo_est = obs.cfo_hz;
 			good++;
 		}
@@ -263,8 +269,11 @@ static void emit_dwell_report(app_ctx_t *ctx, uint32_t f_khz, const novsa_cell_t
 	(void)noclock_metro_compute(ctx->ws->x_s, ctx->ws->valid, ctx->ws->y_rf_ppb,
 				    ctx->ws->rf_valid, APP_DWELL_SLOTS, APP_SLOT_S, &res);
 	char json[4096];
-	(void)noclock_format_dwell_json(&res, json, (int)sizeof(json));
-	sdr_console_printf("NOCLOCK_DWELL_JSON=%s\n", json);
+	if (noclock_format_dwell_json(&res, json, (int)sizeof(json)) >= 0) {
+		sdr_console_printf("NOCLOCK_DWELL_JSON=%s\n", json);
+	} else {
+		sdr_console_printf("[NOCLOCK] DWELL_JSON_ERROR\n");
+	}
 }
 
 static void run_dwell_phase(app_ctx_t *ctx)
@@ -298,10 +307,13 @@ static void run_dwell_phase(app_ctx_t *ctx)
 			const int64_t slot = d_fr / (int64_t)APP_SLOT_FR;
 			if (slot >= 0 && slot < APP_DWELL_SLOTS && (d_fr % (int64_t)APP_SLOT_FR) == 0) {
 				ctx->ws->x_s[slot] = (dt_cyc - 2400000.0 * (double)d_fr) / 240000000.0;
-				ctx->ws->y_rf_ppb[slot] = noclock_y_rf_ppb(f_khz, 0.0, ppb, lo_res, (double)obs.cfo_hz);
-				ctx->ws->valid[slot] = 1U; ctx->ws->rf_valid[slot] = 1U;
+				ctx->ws->valid[slot] = 1U;
+				if (obs.rf_valid) {
+					ctx->ws->y_rf_ppb[slot] = noclock_y_rf_ppb(f_khz, 0.0, ppb, lo_res, (double)obs.cfo_hz);
+					ctx->ws->rf_valid[slot] = 1U;
+					cfo_trk = track_cfo(cfo_trk, obs.cfo_hz);
+				}
 				sinr_sum += (double)obs.rs_sinr_db; dsp_sum += dsp_ms; n_ok++;
-				if (fabsf(obs.cfo_hz - cfo_trk) < 500.0f) cfo_trk = 0.6f * cfo_trk + 0.4f * obs.cfo_hz;
 				if (n_ok >= 20 && (n_ok % 20) == 0) {
 					y_trk = update_running_y(ctx->ws->x_s, ctx->ws->valid, (int)slot, y_trk);
 				}
@@ -361,7 +373,7 @@ static void measure_lte_band(app_ctx_t *ctx, uint32_t f_khz, uint64_t t_boot,
 	const uint64_t fcyc = (uint64_t)((int64_t)APP_FRAME_CYC * (1000000000LL + ppb) / 1000000000LL);
 	(void)probe_gain_40m(ctx, &cell, sf0_cyc, fcyc, f_khz, &lo_res, &cfo_trk);
 	b->pci = cell.pci; b->nprb = cell.nprb; b->ports = cell.ports;
-	b->tdd = cell.tdd; b->corr_ppb = ppb; b->lo_res_hz = lo_res; b->n_tries = APP_BAND_SLOTS;
+	b->tdd = cell.tdd; b->corr_ppb = ppb; b->lo_res_hz = lo_res;
 	memset(ctx->bv, 0, APP_BAND_SLOTS);
 	bool anchored = false; uint64_t t0_ref = 0ULL, t_end = 0ULL; int slot0_k = 0;
 	double sym0_ref = 0.0, sinr_s = 0.0, rf_s = 0.0, rf_s2 = 0.0;
@@ -373,17 +385,19 @@ static void measure_lte_band(app_ctx_t *ctx, uint32_t f_khz, uint64_t t_boot,
 			advance_cyc(sf0_cyc, fcyc, 720000ULL);
 		novsa_cell_t adj = cell; adj.cfo_hz = cfo_trk;
 		uint64_t t0 = 0ULL; noclock_lte_obs_t obs;
+		b->n_tries++;
 		if (!capture_sf0_obs(ctx, &adj, target, &t0, &obs, NULL)) continue;
+		if (obs.rf_valid) cfo_trk = track_cfo(cfo_trk, obs.cfo_hz);
 		if (!anchored) { t0_ref = t0; sym0_ref = obs.sym0_pos_40m; slot0_k = k; anchored = true; }
-		t_end = t0;
+		if (!obs.rf_valid) continue;
 		const double dt_cyc = (double)((int64_t)(t0 - t0_ref)) + 6.0 * (obs.sym0_pos_40m - sym0_ref);
 		const int64_t d_fr = llround(dt_cyc / (2400000.0 * (1.0 + y_init)));
 		const int64_t slot = d_fr / (int64_t)APP_SLOT_FR;
 		if (slot < 0 || slot >= APP_BAND_SLOTS || (d_fr % (int64_t)APP_SLOT_FR) != 0) continue;
+		t_end = t0;
 		ctx->bx[slot] = (dt_cyc - 2400000.0 * (double)d_fr) / 240000000.0;
 		const double yrf = noclock_y_rf_ppb(f_khz, 0.0, ppb, lo_res, (double)obs.cfo_hz);
 		ctx->byrf[slot] = yrf; ctx->bv[slot] = 1U;
-		if (fabsf(obs.cfo_hz - cfo_trk) < 500.0f) cfo_trk = 0.6f * cfo_trk + 0.4f * obs.cfo_hz;
 		sinr_s += (double)obs.rs_sinr_db; rf_s += yrf; rf_s2 += yrf * yrf; b->n_ok++;
 	}
 	if (anc_out) {
@@ -408,7 +422,8 @@ static void measure_nr_band(app_ctx_t *ctx, uint32_t f_khz, float off_hz,
 {
 	memset(b, 0, sizeof(*b));
 	b->is_nr = true; b->carrier_khz = f_khz; b->nr_off_hz = off_hz;
-	b->corr_ppb = anc->ppb; b->n_tries = APP_NR_TRIES;
+	if (anc->fcyc == 0ULL) return;
+	b->corr_ppb = anc->ppb;
 	(void)esp_sdr_set_freq_corr_ppb(anc->ppb);
 	(void)lock_gain(f_khz, ESP_SDR_RX_LPF_AUTO, ESP_SDR_RATE_16MSPS, NULL);
 	const int32_t nr_lo = esp_sdr_get_lo_residual_hz();
@@ -424,18 +439,17 @@ static void measure_nr_band(app_ctx_t *ctx, uint32_t f_khz, float off_hz,
 		const uint64_t cap_at = target - 12000ULL;
 		wait_until_near(cap_at);
 		uint64_t t0 = 0ULL;
-		if (capture_span(ESP_SDR_RATE_16MSPS, cap_at, APP_WAIT_US, ctx->words, &t0) == 0) {
-			nodss_nr_vsa_t nr;
-			if (nodss_nr_vsa_16m(ctx->words, (int)ESP_SDR_RX_SPAN_MAX, off_hz,
-					     f_khz, &ctx->ws->dss_ws, &nr) == 0 && nr.mib_ok) {
-				if (b->n_ok == 0) { t_first = t0; b->pci = nr.pci; }
-				t_last = t0;
-				const double yrf = noclock_y_rf_ppb(f_khz, (double)off_hz, anc->ppb,
-								    nr_lo, (double)nr.cfo_hz);
-				rf_s += yrf; rf_s2 += yrf * yrf; sinr_s += (double)nr.ss_sinr_db;
-				b->n_ok++;
-			}
-		}
+		nodss_nr_vsa_t nr;
+		const bool mib_valid =
+			capture_span(ESP_SDR_RATE_16MSPS, cap_at, APP_WAIT_US, ctx->words, &t0) == 0 &&
+			nodss_nr_vsa_16m(ctx->words, (int)ESP_SDR_RX_SPAN_MAX, off_hz,
+			                 f_khz, &ctx->ws->dss_ws, &nr) == 0 && nr.mib_ok &&
+			isfinite(nr.cfo_hz) && isfinite(nr.ss_sinr_db);
+		if (!noclock_nr_record_attempt(b, mib_valid ? nr.pci : -1)) continue;
+		if (b->n_ok == 1) t_first = t0;
+		t_last = t0;
+		const double yrf = noclock_y_rf_ppb(f_khz, (double)off_hz, anc->ppb, nr_lo, (double)nr.cfo_hz);
+		rf_s += yrf; rf_s2 += yrf * yrf; sinr_s += (double)nr.ss_sinr_db;
 	}
 	if (b->n_ok >= 2) {
 		b->ok = true;
@@ -471,7 +485,7 @@ void app_main(void)
 	}
 	noclock_ws_init(ctx.ws);
 	vTaskDelay(pdMS_TO_TICKS(200));
-	sdr_console_printf("[NOCLOCK] v" NOCLOCK_VERSION " receive-only Stratum-1 clock instrument ready\n");
+	sdr_console_printf("[NOCLOCK] v" NOCLOCK_VERSION " receive-only cellular clock instrument ready\n");
 	run_dwell_phase(&ctx);
 	noclock_forensics_t foren;
 	memset(&foren, 0, sizeof(foren));
@@ -479,13 +493,17 @@ void app_main(void)
 	lte_anchor_t anc;
 	memset(&anc, 0, sizeof(anc));
 	for (int i = 0; i < 5; i++) {
-		measure_lte_band(&ctx, g_forensics_f[i], t_boot, &foren.bands[foren.n_bands++], &anc);
+		lte_anchor_t *nr_anchor = g_forensics_f[i] == g_forensics_f[0] ? &anc : NULL;
+		measure_lte_band(&ctx, g_forensics_f[i], t_boot, &foren.bands[foren.n_bands++], nr_anchor);
 	}
 	measure_nr_band(&ctx, 2120000U, 450000.0f, &anc, t_boot,
 			&foren.bands[foren.n_bands++]);
 	noclock_forensics_finalize(&foren);
 	char json[4096];
-	(void)noclock_format_forensics_json(&foren, json, (int)sizeof(json));
-	sdr_console_printf("NOCLOCK_FORENSICS_JSON=%s\n", json);
+	if (noclock_format_forensics_json(&foren, json, (int)sizeof(json)) >= 0) {
+		sdr_console_printf("NOCLOCK_FORENSICS_JSON=%s\n", json);
+	} else {
+		sdr_console_printf("[NOCLOCK] FORENSICS_JSON_ERROR\n");
+	}
 	sdr_console_printf("[NOCLOCK] DONE\n");
 }

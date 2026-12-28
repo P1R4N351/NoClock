@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* NoClock v1.0.0: Fast 40 MS/s LTE SF 0/5 high-precision CIR timing & deadband-free
+/* NoClock: Fast 40 MS/s LTE SF 0/5 high-precision CIR timing & deadband-free
  * 0.5 ms Port-0 CRS CFO estimator (l=0, l=7). Zero heap, 0 B static .data/.bss. */
 #include "noclock.h"
 
@@ -38,7 +38,8 @@ static void crs_gen_p0(int sf, int l, int pci, int nprb,
 	*v_out = pci % 6;
 }
 
-static float cp_corr_40m(const int16_t *iq40, int n_samp, int base)
+static float cp_corr_40m(const int16_t *iq40, int n_samp, int base,
+			float *cfo_out)
 {
 	static const int soff[4] = { 208, 3063, 5917, 8771 };
 	static const int cp_l[4] = { 208, 188, 188, 188 };
@@ -57,6 +58,10 @@ static float cp_corr_40m(const int16_t *iq40, int n_samp, int base)
 			ey += br * br + bi * bi;
 		}
 	}
+	if (cfo_out) {
+		*cfo_out = (float)(-atan2((double)si, (double)sr) * NOVSA_FS_40M /
+				   (NC_TWO_PI * (double)lag));
+	}
 	const float den = sqrtf(ex * ey) + 1e-6f;
 	return sqrtf(sr * sr + si * si) / den;
 }
@@ -69,7 +74,7 @@ static double coarse_sym0_40m(const int16_t *iq40, int n_samp, double lead_40m)
 	const int nhi = (int)ceil(lead_40m) + 120;
 	for (int p = nlo; p <= nhi; p += 16) {
 		if (p < 4 || p + 12000 >= n_samp) continue;
-		const float m = cp_corr_40m(iq40, n_samp, p);
+		const float m = cp_corr_40m(iq40, n_samp, p, NULL);
 		if (m > best_m) { best_m = m; best_pos = (double)p; }
 	}
 	if (best_m < 0.22f) {
@@ -77,7 +82,7 @@ static double coarse_sym0_40m(const int16_t *iq40, int n_samp, double lead_40m)
 		const int fhi = (int)ceil(lead_40m) + 800;
 		for (int p = flo; p <= fhi; p += 40) {
 			if (p < 4 || p + 12000 >= n_samp) continue;
-			const float m = cp_corr_40m(iq40, n_samp, p);
+			const float m = cp_corr_40m(iq40, n_samp, p, NULL);
 			if (m > best_m) { best_m = m; best_pos = (double)p; }
 		}
 	}
@@ -85,7 +90,7 @@ static double coarse_sym0_40m(const int16_t *iq40, int n_samp, double lead_40m)
 	const int rhi = (int)llround(best_pos) + 16;
 	for (int p = rlo; p <= rhi; p += 4) {
 		if (p < 4 || p + 12000 >= n_samp) continue;
-		const float m = cp_corr_40m(iq40, n_samp, p);
+		const float m = cp_corr_40m(iq40, n_samp, p, NULL);
 		if (m > best_m) { best_m = m; best_pos = (double)p; }
 	}
 	return best_pos;
@@ -189,6 +194,17 @@ static float cfo_step_05ms_2sym(const novsa_ws_t *ws, int nprb, float *coh_out)
 	return (float)(atan2(ci, cr) / (NC_TWO_PI * 0.0005));
 }
 
+/* The 0.5 ms CRS phase repeats every 2 kHz. Use cyclic-prefix phase to
+ * select that branch over the receiver's bounded residual capture range. */
+static bool resolve_lte_cfo(float prior, float step, float cp_cfo, float *estimated)
+{
+	const float crs_cfo = prior + step;
+	const float unwrapped = crs_cfo + 2000.0f * roundf((cp_cfo - crs_cfo) / 2000.0f);
+	if (fabsf(unwrapped - cp_cfo) > 450.0f || fabsf(unwrapped) > 6500.0f) return false;
+	*estimated = unwrapped;
+	return true;
+}
+
 static float compute_crs_sinr_db(const novsa_ws_t *ws, int nprb)
 {
 	const int n_crs = 2 * nprb;
@@ -264,30 +280,37 @@ int noclock_lte_obs_40m(noclock_ws_t *ws, const int16_t *iq40, int n_samp,
 	out->sf = sf;
 	out->nprb = cell->nprb;
 	novsa_ws_t *lw = &ws->dss_ws.lte_ws;
+	if (!isfinite(lead_40m) || lead_40m < 0.0 || lead_40m >= (double)(n_samp - 12000) ||
+	    !isfinite(cell->cfo_hz) || fabsf(cell->cfo_hz) > 6500.0f) return -1;
 	const double coarse = coarse_sym0_40m(iq40, n_samp, lead_40m);
 	const double sym0_p1 = fine_timing_pass1(lw, iq40, n_samp, cell, sf, coarse);
-	float cfo = cell->cfo_hz, coh = 0.0f, df_rem = 0.0f;
+	float cfo = cell->cfo_hz, coh = 0.0f, df_rem = 0.0f, cp_cfo = 0.0f;
+	const float cp_coh = cp_corr_40m(iq40, n_samp, (int)coarse, &cp_cfo);
 	extract_2crs(lw, iq40, n_samp, sym0_p1, cell, sf, cfo);
-	const float df1 = cfo_step_05ms_2sym(lw, cell->nprb, &coh);
-	if (coh >= 0.35f && fabsf(df1) < 900.0f) {
-		cfo += df1;
-		df_rem = df1;
-		if (fabsf(df1) > 40.0f) {
-			extract_2crs(lw, iq40, n_samp, sym0_p1, cell, sf, cfo);
-			const float df2 = cfo_step_05ms_2sym(lw, cell->nprb, &coh);
-			if (coh >= 0.35f && fabsf(df2) < 900.0f) { cfo += df2; df_rem = df2; }
-			else df_rem = 0.0f;
-		}
+	float step = cfo_step_05ms_2sym(lw, cell->nprb, &coh);
+	float candidate = 0.0f;
+	if (coh >= 0.50f) df_rem = step;
+	bool rf_valid = coh >= 0.50f && cp_coh >= 0.22f &&
+			resolve_lte_cfo(cfo, step, cp_cfo, &candidate);
+	if (rf_valid && fabsf(candidate - cfo) > 40.0f) {
+		extract_2crs(lw, iq40, n_samp, sym0_p1, cell, sf, candidate);
+		step = cfo_step_05ms_2sym(lw, cell->nprb, &coh);
+		df_rem = (coh >= 0.50f) ? step : 0.0f;
+		rf_valid = coh >= 0.50f && fabsf(step) <= 300.0f &&
+			   fabsf(candidate + step - cp_cfo) <= 450.0f;
+		candidate += step;
 	}
 	float pk_ratio = 0.0f;
 	const double sym0_fine = fine_timing_cir_2048(ws, cell->nprb, sym0_p1, df_rem, &pk_ratio);
 	const float sinr_db = compute_crs_sinr_db(lw, cell->nprb);
 	out->sym0_pos_40m = sym0_fine;
-	out->cfo_hz = cfo;
+	out->cfo_hz = NAN;
 	out->rs_sinr_db = sinr_db;
 	out->crs_coh = coh;
 	out->cir_peak_ratio = pk_ratio;
 	out->ok = (sinr_db >= 10.0f && coh >= 0.50f &&
-		   fabs(sym0_fine - lead_40m) < 1600.0 && isfinite(sym0_fine) && isfinite(cfo));
+		   fabs(sym0_fine - lead_40m) < 1600.0 && isfinite(sym0_fine));
+	out->rf_valid = out->ok && rf_valid && fabsf(candidate) <= 6500.0f;
+	if (out->rf_valid) out->cfo_hz = candidate;
 	return out->ok ? 0 : -2;
 }

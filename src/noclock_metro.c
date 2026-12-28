@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* NoClock v1.0.0: Overlapping ADEV/HDEV/MDEV/TDEV metrology, 3-state Joseph-form
+/* NoClock: Overlapping ADEV/HDEV/MDEV/TDEV metrology, 3-state Joseph-form
  * Kalman clock discipline + holdover evaluator, bracketed multi-band forensics,
  * and strict zero-PII RFC-8259 JSON formatters. Zero heap, 0 B .data/.bss. */
 #include "noclock.h"
@@ -13,7 +13,7 @@
 #define NC_KF_Q3 1.0e-21
 #define NC_KF_R  1.0e-16 /* (10 ns)^2 */
 
-static double safe_d(double v) { return isfinite(v) ? v : 0.0; }
+
 
 static void compute_tau_pt(const double *x_s, const uint8_t *valid, int n,
 			   double t0_s, int m, noclock_tau_pt_t *pt)
@@ -53,6 +53,7 @@ static void compute_tau_pt(const double *x_s, const uint8_t *valid, int n,
 			const double mu = inn / (double)nv;
 			sm += mu * mu;
 			nm++;
+			if (nv < m) pt->n_mdev_partial++;
 		}
 	}
 	const double tau2 = pt->tau_s * pt->tau_s;
@@ -316,7 +317,7 @@ static void run_kalman_discipline(const double *x_s, const uint8_t *valid,
 			inn_s2 += ins * ins;
 			if (fabs(ins) > max_inn) max_inn = fabs(ins);
 			n_inn++;
-			if (y_rf && rf_valid && rf_valid[k]) {
+			if (y_rf && rf_valid && rf_valid[k] && isfinite(y_rf[k])) {
 				const double diff = y_rf[k] - kf.s[1] * 1.0e9;
 				rfd += diff; rfd2 += diff * diff; n_rf++;
 			}
@@ -344,7 +345,7 @@ int noclock_metro_compute(const double *x_s, const uint8_t *valid,
 			  const double *y_rf_ppb, const uint8_t *rf_valid,
 			  int n_slots, double t0_s, noclock_dwell_res_t *res)
 {
-	if (!x_s || !valid || !res || n_slots < 16 || n_slots > NOCLOCK_MAX_PTS || t0_s <= 0.0) {
+	if (!x_s || !valid || !res || n_slots < 16 || n_slots > NOCLOCK_MAX_PTS || !isfinite(t0_s) || t0_s <= 0.0) {
 		return -1;
 	}
 	res->t0_step_s = t0_s;
@@ -353,9 +354,10 @@ int noclock_metro_compute(const double *x_s, const uint8_t *valid,
 	double rf_sum = 0.0;
 	for (int k = 0; k < n_slots; k++) {
 		if (valid[k]) n_valid++;
-		if (y_rf_ppb && rf_valid && rf_valid[k]) { rf_sum += y_rf_ppb[k]; n_rf++; }
+		if (y_rf_ppb && rf_valid && rf_valid[k] && isfinite(y_rf_ppb[k])) { rf_sum += y_rf_ppb[k]; n_rf++; }
 	}
 	res->n_valid = n_valid;
+	res->n_rf_valid = n_rf;
 	res->valid_pct = 100.0f * (float)n_valid / (float)n_slots;
 	if (n_valid < 16) return -2;
 	double a = 0.0, b = 0.0;
@@ -378,135 +380,232 @@ int noclock_metro_compute(const double *x_s, const uint8_t *valid,
 	return res->ok ? 0 : -2;
 }
 
-void noclock_forensics_finalize(noclock_forensics_t *f)
+bool noclock_nr_record_attempt(noclock_band_t *band, int mib_pci)
 {
-	if (!f || f->n_bands <= 0 || f->n_bands > NOCLOCK_MAX_BANDS) return;
-	int a1 = -1, a2 = -1;
+	band->n_tries++;
+	if (mib_pci < 0 || mib_pci > 1007) return false;
+	if (band->n_ok == 0) band->pci = mib_pci;
+	if (band->pci != mib_pci) return false;
+	band->n_ok++;
+	return true;
+}
+
+static bool usable_lte_anchor(const noclock_band_t *band)
+{
+	return band->ok && !band->is_nr && isfinite(band->t_mid_s) &&
+	       isfinite(band->y_time_ppb) && band->pci >= 0 && band->pci <= 503;
+}
+
+static bool same_lte_cell(const noclock_band_t *a, const noclock_band_t *b)
+{
+	return a->carrier_khz == b->carrier_khz && a->pci == b->pci &&
+	       a->nprb == b->nprb && a->ports == b->ports && a->tdd == b->tdd;
+}
+
+static void select_lte_bracket(noclock_forensics_t *f)
+{
 	for (int i = 0; i < f->n_bands; i++) {
-		if (f->bands[i].ok && !f->bands[i].is_nr) { a1 = i; break; }
-	}
-	if (a1 < 0) { f->ok = false; return; }
-	for (int i = f->n_bands - 1; i > a1; i--) {
-		if (f->bands[i].ok && !f->bands[i].is_nr &&
-		    f->bands[i].carrier_khz == f->bands[a1].carrier_khz) { a2 = i; break; }
-	}
-	f->anchor_a1_idx = a1;
-	f->anchor_a2_idx = a2;
-	f->anchor_span_s = (a2 >= 0) ? (f->bands[a2].t_mid_s - f->bands[a1].t_mid_s) : 0.0;
-	f->anchor_drift_ppb_per_s = (a2 >= 0 && f->anchor_span_s > 0.1) ?
-		((f->bands[a2].y_time_ppb - f->bands[a1].y_time_ppb) / f->anchor_span_s) : 0.0;
-	double max_fe = 0.0, max_se = 0.0;
-	for (int i = 0; i < f->n_bands; i++) {
-		noclock_band_t *b = &f->bands[i];
-		if (!b->ok) { b->verdict = NOCLOCK_VERDICT_INVALID; continue; }
-		const double y_ref = f->bands[a1].y_time_ppb +
-				     f->anchor_drift_ppb_per_s * (b->t_mid_s - f->bands[a1].t_mid_s);
-		if (b->is_nr) {
-			b->delta_self_ppb = 0.0;
-			b->delta_frame_vs_anchor_ppb = 0.0;
-			b->delta_rf_vs_anchor_ppb = y_ref - b->y_rf_ppb;
-			b->verdict = (fabs(b->delta_rf_vs_anchor_ppb) > 80.0) ?
-				NOCLOCK_VERDICT_RF_CARRIER_OFFSET : NOCLOCK_VERDICT_STRATUM1_LOCKED;
-		} else {
-			b->delta_self_ppb = b->y_time_ppb - b->y_rf_ppb;
-			b->delta_frame_vs_anchor_ppb = y_ref - b->y_time_ppb;
-			b->delta_rf_vs_anchor_ppb = y_ref - b->y_rf_ppb;
-			if (fabs(b->delta_frame_vs_anchor_ppb) > 50.0) {
-				b->verdict = NOCLOCK_VERDICT_FRAME_CLOCK_OFFSET;
-			} else if (fabs(b->delta_rf_vs_anchor_ppb) > 80.0 ||
-				   fabs(b->delta_self_ppb) > 80.0) {
-				b->verdict = NOCLOCK_VERDICT_RF_CARRIER_OFFSET;
-			} else {
-				b->verdict = NOCLOCK_VERDICT_STRATUM1_LOCKED;
-			}
-			if (fabs(b->delta_frame_vs_anchor_ppb) > max_fe) max_fe = fabs(b->delta_frame_vs_anchor_ppb);
-			if (fabs(b->delta_self_ppb) > max_se) max_se = fabs(b->delta_self_ppb);
+		if (usable_lte_anchor(&f->bands[i])) {
+			f->anchor_a1_idx = i;
+			break;
 		}
 	}
-	f->max_lte_frame_err_ppb = max_fe;
-	f->max_lte_self_err_ppb = max_se;
-	f->ok = true;
+	if (f->anchor_a1_idx < 0) return;
+	const noclock_band_t *a1 = &f->bands[f->anchor_a1_idx];
+	for (int i = f->n_bands - 1; i > f->anchor_a1_idx; i--) {
+		const noclock_band_t *a2 = &f->bands[i];
+		if (usable_lte_anchor(a2) && same_lte_cell(a1, a2) && a2->t_mid_s - a1->t_mid_s > 0.1) {
+			f->anchor_a2_idx = i;
+			f->anchor_span_s = a2->t_mid_s - a1->t_mid_s;
+			f->anchor_drift_ppb_per_s = (a2->y_time_ppb - a1->y_time_ppb) / f->anchor_span_s;
+			return;
+		}
+	}
+}
+
+static void classify_band(noclock_band_t *band, const noclock_forensics_t *f)
+{
+	band->reference_extrapolated = false;
+	band->delta_self_ppb = NAN;
+	band->delta_frame_vs_anchor_ppb = NAN;
+	band->delta_rf_vs_anchor_ppb = NAN;
+	band->verdict = NOCLOCK_VERDICT_INVALID;
+	if (!band->ok || !isfinite(band->t_mid_s) || !isfinite(band->y_rf_ppb) ||
+	    (!band->is_nr && !isfinite(band->y_time_ppb))) return;
+	if (!band->is_nr) band->delta_self_ppb = band->y_time_ppb - band->y_rf_ppb;
+	if (!f->ok) {
+		band->verdict = NOCLOCK_VERDICT_UNBRACKETED;
+		return;
+	}
+	const noclock_band_t *a1 = &f->bands[f->anchor_a1_idx];
+	const noclock_band_t *a2 = &f->bands[f->anchor_a2_idx];
+	const double y_ref = a1->y_time_ppb + f->anchor_drift_ppb_per_s * (band->t_mid_s - a1->t_mid_s);
+	band->reference_extrapolated = band->t_mid_s < a1->t_mid_s || band->t_mid_s > a2->t_mid_s;
+	band->delta_rf_vs_anchor_ppb = y_ref - band->y_rf_ppb;
+	if (!band->is_nr) band->delta_frame_vs_anchor_ppb = y_ref - band->y_time_ppb;
+	if (fabs(band->delta_frame_vs_anchor_ppb) > 50.0) {
+		band->verdict = NOCLOCK_VERDICT_FRAME_CLOCK_OFFSET;
+	} else if (fabs(band->delta_rf_vs_anchor_ppb) > 80.0 || fabs(band->delta_self_ppb) > 80.0) {
+		band->verdict = NOCLOCK_VERDICT_RF_CARRIER_OFFSET;
+	} else {
+		band->verdict = NOCLOCK_VERDICT_RELATIVE_COHERENT;
+	}
+}
+
+void noclock_forensics_finalize(noclock_forensics_t *f)
+{
+	if (!f) return;
+	f->ok = false;
+	f->anchor_a1_idx = -1;
+	f->anchor_a2_idx = -1;
+	f->anchor_span_s = NAN;
+	f->anchor_drift_ppb_per_s = NAN;
+	f->max_lte_frame_err_ppb = NAN;
+	f->max_lte_self_err_ppb = NAN;
+	if (f->n_bands <= 0 || f->n_bands > NOCLOCK_MAX_BANDS) return;
+
+	select_lte_bracket(f);
+	f->ok = f->anchor_a2_idx >= 0;
+	for (int i = 0; i < f->n_bands; i++) {
+		noclock_band_t *band = &f->bands[i];
+		classify_band(band, f);
+		if (band->is_nr || band->verdict == NOCLOCK_VERDICT_INVALID) continue;
+		f->max_lte_frame_err_ppb = fmax(f->max_lte_frame_err_ppb, fabs(band->delta_frame_vs_anchor_ppb));
+		f->max_lte_self_err_ppb = fmax(f->max_lte_self_err_ppb, fabs(band->delta_self_ppb));
+	}
+}
+
+/* Enough for every finite double rendered in %.11g, including sign and exponent. */
+static const char *json_number(double value, char text[32])
+{
+	if (!isfinite(value)) return "null";
+	(void)snprintf(text, 32, "%.11g", value);
+	return text;
+}
+
+static int format_tau_json(const noclock_tau_pt_t *t, bool comma, char *buf, int limit)
+{
+	char n[5][32];
+	return snprintf(buf, (size_t)limit,
+		"%s{\"m\":%d,\"tau_s\":%s,\"adev\":%s,\"hdev\":%s,"
+		"\"mdev\":%s,\"tdev_ns\":%s,\"na\":%d,\"nh\":%d,\"nm\":%d,\"nm_partial\":%d}",
+		comma ? "," : "", t->m, json_number(t->tau_s, n[0]),
+		json_number(t->n_adev >= 2 ? t->adev : NAN, n[1]),
+		json_number(t->n_hdev >= 2 ? t->hdev : NAN, n[2]),
+		json_number(t->n_mdev >= 2 ? t->mdev : NAN, n[3]),
+		json_number(t->n_mdev >= 2 ? t->tdev_ns : NAN, n[4]),
+		t->n_adev, t->n_hdev, t->n_mdev, t->n_mdev_partial);
+}
+
+static int format_kf_json(const noclock_kf_res_t *k, char *buf, int limit)
+{
+	char n[17][32];
+	const bool holdover = k->holdover_dur_s > 0.0;
+	return snprintf(buf, (size_t)limit,
+		"],\"kf\":{\"ok\":%s,\"n\":%d,\"raw_pk_ns\":%s,\"raw_end_ns\":%s,"
+		"\"innov_rms_ns\":%s,\"innov_p95_ns\":%s,\"y_start_ppb\":%s,\"y_end_ppb\":%s,"
+		"\"drift_ppb_s\":%s,\"drift_h1\":%s,\"drift_h2\":%s,\"rf_kf_mean_ppb\":%s,"
+		"\"rf_kf_rms_ppb\":%s,\"n_rf\":%d,\"ho_dur_s\":%s,\"ho_raw_end_ns\":%s,"
+		"\"ho_2s_end_ns\":%s,\"ho_2s_rms_ns\":%s,\"ho_3s_end_ns\":%s,\"ho_3s_rms_ns\":%s}}",
+		k->ok ? "true" : "false", k->n_used,
+		json_number(k->ok ? k->raw_wander_peak_ns : NAN, n[0]),
+		json_number(k->ok ? k->raw_wander_end_ns : NAN, n[1]),
+		json_number(k->ok ? k->innov_rms_ns : NAN, n[2]),
+		json_number(k->ok ? k->innov_p95_ns : NAN, n[3]),
+		json_number(k->ok ? k->y_start_ppb : NAN, n[4]),
+		json_number(k->ok ? k->y_end_ppb : NAN, n[5]),
+		json_number(k->ok ? k->drift_ppb_per_s : NAN, n[6]),
+		json_number(k->ok ? k->drift_first_half_ppb_per_s : NAN, n[7]),
+		json_number(k->ok ? k->drift_second_half_ppb_per_s : NAN, n[8]),
+		json_number(k->n_rf_cmp > 0 ? k->rf_vs_kf_mean_ppb : NAN, n[9]),
+		json_number(k->n_rf_cmp > 0 ? k->rf_vs_kf_rms_ppb : NAN, n[10]), k->n_rf_cmp,
+		json_number(holdover ? k->holdover_dur_s : NAN, n[11]),
+		json_number(holdover ? k->holdover_raw_end_ns : NAN, n[12]),
+		json_number(holdover ? k->holdover_2state_end_ns : NAN, n[13]),
+		json_number(holdover ? k->holdover_2state_rms_ns : NAN, n[14]),
+		json_number(holdover ? k->holdover_3state_end_ns : NAN, n[15]),
+		json_number(holdover ? k->holdover_3state_rms_ns : NAN, n[16]));
 }
 
 int noclock_format_dwell_json(const noclock_dwell_res_t *r, char *buf, int max_len)
 {
-	if (!r || !buf || max_len < 64) return -1;
+	if (!r || !buf || max_len < 64 || r->n_taus < 0 || r->n_taus > NOCLOCK_MAX_TAUS) return -1;
+	char n[6][32];
 	int pos = snprintf(buf, (size_t)max_len,
 		"{\"ok\":%s,\"ver\":\"" NOCLOCK_VERSION "\",\"f_khz\":%lu,\"pci\":%d,\"nprb\":%d,"
-		"\"ports\":%d,\"tdd\":%s,\"corr_ppb\":%ld,\"lo_res_hz\":%ld,"
-		"\"t0_s\":%.4f,\"n_slots\":%d,\"n_valid\":%d,\"valid_pct\":%.2f,\"sinr_db\":%.2f,"
-		"\"y_time_ppb\":%.3f,\"y_rf_ppb\":%.3f,\"delta_rf_time_ppb\":%.3f,\"taus\":[",
+		"\"ports\":%d,\"tdd\":%s,\"corr_ppb\":%ld,\"lo_res_hz\":%ld,\"t0_s\":%s,"
+		"\"n_slots\":%d,\"n_valid\":%d,\"n_rf_valid\":%d,\"valid_pct\":%s,\"sinr_db\":%s,"
+		"\"y_time_ppb\":%s,\"y_rf_ppb\":%s,\"delta_rf_time_ppb\":%s,"
+		"\"mdev_method\":\"masked_80pct\",\"taus\":[",
 		r->ok ? "true" : "false", (unsigned long)r->carrier_khz, r->pci, r->nprb,
 		r->ports, r->tdd ? "true" : "false", (long)r->corr_ppb, (long)r->lo_res_hz,
-		safe_d(r->t0_step_s), r->n_slots, r->n_valid, (double)r->valid_pct,
-		(double)r->mean_sinr_db, safe_d(r->mean_y_time_ppb), safe_d(r->mean_y_rf_ppb),
-		safe_d(r->delta_rf_time_ppb));
-	for (int i = 0; i < r->n_taus && pos > 0 && pos < max_len; i++) {
-		const noclock_tau_pt_t *t = &r->taus[i];
-		pos += snprintf(buf + pos, (size_t)(max_len - pos),
-			"%s{\"m\":%d,\"tau_s\":%.3f,\"adev\":%.10e,\"hdev\":%.10e,"
-			"\"mdev\":%.10e,\"tdev_ns\":%.6f,\"na\":%d,\"nh\":%d,\"nm\":%d}",
-			(i > 0) ? "," : "", t->m, safe_d(t->tau_s), safe_d(t->adev),
-			safe_d(t->hdev), safe_d(t->mdev), safe_d(t->tdev_ns),
-			t->n_adev, t->n_hdev, t->n_mdev);
+		json_number(r->t0_step_s, n[0]), r->n_slots, r->n_valid, r->n_rf_valid,
+		json_number((double)r->valid_pct, n[1]), json_number((double)r->mean_sinr_db, n[2]),
+		json_number(r->ok ? r->mean_y_time_ppb : NAN, n[3]),
+		json_number(r->n_rf_valid > 0 ? r->mean_y_rf_ppb : NAN, n[4]),
+		json_number(r->ok && r->n_rf_valid > 0 ? r->delta_rf_time_ppb : NAN, n[5]));
+	for (int i = 0; i < r->n_taus && pos >= 0 && pos < max_len; i++) {
+		int count = format_tau_json(&r->taus[i], i > 0, buf + pos, max_len - pos);
+		if (count < 0) return -1;
+		pos += count;
 	}
-	if (pos > 0 && pos < max_len) {
-		const noclock_kf_res_t *k = &r->kf;
-		pos += snprintf(buf + pos, (size_t)(max_len - pos),
-			"],\"kf\":{\"ok\":%s,\"n\":%d,\"raw_pk_ns\":%.1f,\"raw_end_ns\":%.1f,"
-			"\"innov_rms_ns\":%.3f,\"innov_p95_ns\":%.3f,\"y_start_ppb\":%.3f,"
-			"\"y_end_ppb\":%.3f,\"drift_ppb_s\":%.4f,\"drift_h1\":%.4f,\"drift_h2\":%.4f,"
-			"\"rf_kf_mean_ppb\":%.3f,\"rf_kf_rms_ppb\":%.3f,\"n_rf\":%d,"
-			"\"ho_dur_s\":%.2f,\"ho_raw_end_ns\":%.1f,\"ho_2s_end_ns\":%.1f,"
-			"\"ho_2s_rms_ns\":%.2f,\"ho_3s_end_ns\":%.1f,\"ho_3s_rms_ns\":%.2f}}",
-			k->ok ? "true" : "false", k->n_used, safe_d(k->raw_wander_peak_ns),
-			safe_d(k->raw_wander_end_ns), safe_d(k->innov_rms_ns),
-			safe_d(k->innov_p95_ns), safe_d(k->y_start_ppb), safe_d(k->y_end_ppb),
-			safe_d(k->drift_ppb_per_s), safe_d(k->drift_first_half_ppb_per_s),
-			safe_d(k->drift_second_half_ppb_per_s), safe_d(k->rf_vs_kf_mean_ppb),
-			safe_d(k->rf_vs_kf_rms_ppb), k->n_rf_cmp, safe_d(k->holdover_dur_s),
-			safe_d(k->holdover_raw_end_ns), safe_d(k->holdover_2state_end_ns),
-			safe_d(k->holdover_2state_rms_ns), safe_d(k->holdover_3state_end_ns),
-			safe_d(k->holdover_3state_rms_ns));
-	}
-	return pos;
+	if (pos < 0 || pos >= max_len) return -1;
+	const int tail = format_kf_json(&r->kf, buf + pos, max_len - pos);
+	return tail >= 0 && tail < max_len - pos ? pos + tail : -1;
 }
 
 static const char *verdict_str(uint8_t v)
 {
-	if (v == NOCLOCK_VERDICT_STRATUM1_LOCKED) return "STRATUM1_LOCKED";
+	if (v == NOCLOCK_VERDICT_RELATIVE_COHERENT) return "RELATIVE_COHERENT";
 	if (v == NOCLOCK_VERDICT_RF_CARRIER_OFFSET) return "RF_CARRIER_OFFSET";
 	if (v == NOCLOCK_VERDICT_FRAME_CLOCK_OFFSET) return "FRAME_CLOCK_OFFSET";
+	if (v == NOCLOCK_VERDICT_UNBRACKETED) return "UNBRACKETED";
 	return "INVALID";
+}
+
+static int format_band_json(const noclock_band_t *b, bool comma, char *buf, int limit)
+{
+	char n[10][32];
+	const char *reference = "unavailable";
+	if (b->verdict != NOCLOCK_VERDICT_INVALID && b->verdict != NOCLOCK_VERDICT_UNBRACKETED) {
+		reference = b->reference_extrapolated ? "extrapolated" : "bracketed";
+	}
+	return snprintf(buf, (size_t)limit,
+		"%s{\"ok\":%s,\"nr\":%s,\"f_khz\":%lu,\"off_hz\":%s,\"pci\":%d,"
+		"\"nprb\":%d,\"ports\":%d,\"tdd\":%s,\"corr_ppb\":%ld,\"lo_res_hz\":%ld,"
+		"\"t_mid_s\":%s,\"n_ok\":%d,\"n_tries\":%d,\"sinr_db\":%s,"
+		"\"y_time_ppb\":%s,\"y_time_se\":%s,\"y_rf_ppb\":%s,\"y_rf_se\":%s,"
+		"\"d_self_ppb\":%s,\"d_frame_ppb\":%s,\"d_rf_ppb\":%s,"
+		"\"reference\":\"%s\",\"verdict\":\"%s\"}",
+		comma ? "," : "", b->ok ? "true" : "false", b->is_nr ? "true" : "false",
+		(unsigned long)b->carrier_khz, json_number((double)b->nr_off_hz, n[0]),
+		b->pci, b->nprb, b->ports, b->tdd ? "true" : "false", (long)b->corr_ppb, (long)b->lo_res_hz,
+		json_number(b->ok ? b->t_mid_s : NAN, n[1]), b->n_ok, b->n_tries,
+		json_number(b->ok ? (double)b->mean_sinr_db : NAN, n[2]),
+		json_number(b->ok && !b->is_nr ? b->y_time_ppb : NAN, n[3]),
+		json_number(b->ok && !b->is_nr ? b->y_time_se_ppb : NAN, n[4]),
+		json_number(b->ok ? b->y_rf_ppb : NAN, n[5]), json_number(b->ok ? b->y_rf_se_ppb : NAN, n[6]),
+		json_number(b->delta_self_ppb, n[7]), json_number(b->delta_frame_vs_anchor_ppb, n[8]),
+		json_number(b->delta_rf_vs_anchor_ppb, n[9]), reference, verdict_str(b->verdict));
 }
 
 int noclock_format_forensics_json(const noclock_forensics_t *f, char *buf, int max_len)
 {
-	if (!f || !buf || max_len < 64) return -1;
+	if (!f || !buf || max_len < 64 || f->n_bands < 0 || f->n_bands > NOCLOCK_MAX_BANDS) return -1;
+	char n[4][32];
 	int pos = snprintf(buf, (size_t)max_len,
 		"{\"ok\":%s,\"ver\":\"" NOCLOCK_VERSION "\",\"a1\":%d,\"a2\":%d,"
-		"\"anchor_drift_ppb_s\":%.4f,\"anchor_span_s\":%.2f,"
-		"\"max_lte_frame_err_ppb\":%.3f,\"max_lte_self_err_ppb\":%.3f,\"bands\":[",
+		"\"anchor_drift_ppb_s\":%s,\"anchor_span_s\":%s,"
+		"\"max_lte_frame_err_ppb\":%s,\"max_lte_self_err_ppb\":%s,\"bands\":[",
 		f->ok ? "true" : "false", f->anchor_a1_idx, f->anchor_a2_idx,
-		safe_d(f->anchor_drift_ppb_per_s), safe_d(f->anchor_span_s),
-		safe_d(f->max_lte_frame_err_ppb), safe_d(f->max_lte_self_err_ppb));
-	for (int i = 0; i < f->n_bands && pos > 0 && pos < max_len; i++) {
-		const noclock_band_t *b = &f->bands[i];
-		pos += snprintf(buf + pos, (size_t)(max_len - pos),
-			"%s{\"ok\":%s,\"nr\":%s,\"f_khz\":%lu,\"off_hz\":%.1f,\"pci\":%d,"
-			"\"nprb\":%d,\"ports\":%d,\"tdd\":%s,\"corr_ppb\":%ld,\"lo_res_hz\":%ld,"
-			"\"t_mid_s\":%.3f,\"n_ok\":%d,\"n_tries\":%d,\"sinr_db\":%.2f,"
-			"\"y_time_ppb\":%.3f,\"y_time_se\":%.3f,\"y_rf_ppb\":%.3f,\"y_rf_se\":%.3f,"
-			"\"d_self_ppb\":%.3f,\"d_frame_ppb\":%.3f,\"d_rf_ppb\":%.3f,\"verdict\":\"%s\"}",
-			(i > 0) ? "," : "", b->ok ? "true" : "false", b->is_nr ? "true" : "false",
-			(unsigned long)b->carrier_khz, (double)b->nr_off_hz, b->pci, b->nprb,
-			b->ports, b->tdd ? "true" : "false", (long)b->corr_ppb, (long)b->lo_res_hz,
-			safe_d(b->t_mid_s), b->n_ok, b->n_tries, (double)b->mean_sinr_db,
-			safe_d(b->y_time_ppb), safe_d(b->y_time_se_ppb), safe_d(b->y_rf_ppb),
-			safe_d(b->y_rf_se_ppb), safe_d(b->delta_self_ppb),
-			safe_d(b->delta_frame_vs_anchor_ppb), safe_d(b->delta_rf_vs_anchor_ppb),
-			verdict_str(b->verdict));
+		json_number(f->anchor_drift_ppb_per_s, n[0]), json_number(f->anchor_span_s, n[1]),
+		json_number(f->max_lte_frame_err_ppb, n[2]), json_number(f->max_lte_self_err_ppb, n[3]));
+	for (int i = 0; i < f->n_bands && pos >= 0 && pos < max_len; i++) {
+		int count = format_band_json(&f->bands[i], i > 0, buf + pos, max_len - pos);
+		if (count < 0) return -1;
+		pos += count;
 	}
-	if (pos > 0 && pos < max_len) pos += snprintf(buf + pos, (size_t)(max_len - pos), "]}");
-	return pos;
+	if (pos < 0 || max_len - pos <= 2) return -1;
+	memcpy(buf + pos, "]}", 3);
+	return pos + 2;
 }
