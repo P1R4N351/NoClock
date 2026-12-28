@@ -1,0 +1,10 @@
+build/
+firmware/build/
+firmware/sdkconfig
+firmware/sdkconfig.old
+noclock_verify
+noclock_verify_asan
+*.o
+*.bin
+__pycache__/
+*.pyc
