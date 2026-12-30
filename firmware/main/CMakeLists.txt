@@ -1,5 +1,7 @@
 idf_component_register(
     SRCS "app_main.c"
+         "../../src/noclock_twoway.c"
+         "../../src/softsim_gate.c"
          "../../src/novsa_dsp.c"
          "../../src/novsa_sync.c"
          "../../src/nodss_nr_vsa.c"

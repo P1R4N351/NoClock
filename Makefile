@@ -49,3 +49,9 @@ check: all noclock_unit noclock_unit_asan
 
 clean:
 	rm -f $(OBJS) noclock_verify noclock_verify_asan noclock_unit noclock_unit_asan
+
+.PHONY: tx_test
+tx_test:
+	$(CC) -std=c11 -O1 -g -Wall -Wextra -Werror -Wpedantic -Wconversion -Wshadow -fsanitize=address,undefined -Iinclude src/softsim_gate.c src/noclock_twoway.c tests/test_tx_variant.c -lm -o /tmp/NoClock_tx_test
+	/tmp/NoClock_tx_test
+	rm -f /tmp/NoClock_tx_test
