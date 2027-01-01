@@ -14,6 +14,10 @@
 #include "noclock.h"
 #include "nvs_flash.h"
 #include "sdr_os.h"
+#include "watcher_trial.h"
+#if defined(SDR_ENABLE_TX) && SDR_ENABLE_TX
+#include "softsim_gate.h"
+#endif
 
 #define APP_FRAME_CYC   2400000ULL
 #define APP_DWELL_SLOTS 600
@@ -24,6 +28,7 @@
 #define APP_BAND_SLOTS  25
 #define APP_NR_TRIES    16
 #define APP_NR_WANT     8
+#define APP_FULL_JSON_SZ 16384
 
 static const uint32_t g_dwell_pref[4] = { 2120000U, 2605000U, 2650000U, 1937500U };
 static const uint32_t g_forensics_f[5] = { 2120000U, 1937500U, 2605000U, 2650000U, 2120000U };
@@ -35,7 +40,19 @@ typedef struct {
 	double       *bx;
 	double       *byrf;
 	uint8_t      *bv;
+	char         *full_json;
+	size_t        full_pos;
 } app_ctx_t;
+
+#if defined(SDR_BOARD_WATCHER) && SDR_BOARD_WATCHER
+static void jcat(app_ctx_t *ctx, const char *s)
+{
+	if (!ctx || !ctx->full_json || !s || ctx->full_pos + 1U >= APP_FULL_JSON_SZ) return;
+	const size_t rem = APP_FULL_JSON_SZ - ctx->full_pos;
+	const int w = snprintf(ctx->full_json + ctx->full_pos, rem, "%s", s);
+	if (w > 0) ctx->full_pos += ((size_t)w < rem) ? (size_t)w : (rem - 1U);
+}
+#endif
 
 static void *psram_calloc(size_t n, size_t sz)
 {
@@ -271,6 +288,10 @@ static void emit_dwell_report(app_ctx_t *ctx, uint32_t f_khz, const novsa_cell_t
 	char json[4096];
 	if (noclock_format_dwell_json(&res, json, (int)sizeof(json)) >= 0) {
 		sdr_console_printf("NOCLOCK_DWELL_JSON=%s\n", json);
+#if defined(SDR_BOARD_WATCHER) && SDR_BOARD_WATCHER
+		jcat(ctx, "\"dwell\":");
+		jcat(ctx, json);
+#endif
 	} else {
 		sdr_console_printf("[NOCLOCK] DWELL_JSON_ERROR\n");
 	}
@@ -464,54 +485,99 @@ static void measure_nr_band(app_ctx_t *ctx, uint32_t f_khz, float off_hz,
 			   (double)b->mean_sinr_db, b->y_rf_ppb);
 }
 
-#if defined(SDR_ENABLE_TX) && SDR_ENABLE_TX
-#include <errno.h>
-#include <esp_sdr/esp_sdr_tx.h>
-#include "softsim_gate.h"
-#include "noclock_twoway.h"
-
-static int sdr_tx_set_gain_gated(const softsim_gate_t *gate, int gain) __attribute__((used));
-static int sdr_tx_set_gain_gated(const softsim_gate_t *gate, int gain)
+#if defined(SDR_BOARD_WATCHER) && SDR_BOARD_WATCHER
+static void watcher_run_noclock(app_ctx_t *ctx, wt_ctx_t *trial)
 {
-    const int rc = softsim_gate_require_tx(gate);
-    if (rc != 0) return rc;
-    return esp_sdr_tx_set_gain(gain);
-}
-
-static void sdr_tx_banner(void)
-{
-    softsim_gate_t gate = {0};
-    const int rc = sdr_tx_set_gain_gated(&gate, 0);
-    printf("[SDR-TX] SoftSIM-gated RX/TX variant enabled (unarmed rc=%d; load 130-hex TLV to arm)\n", rc);
+	jcat(ctx, "{\"v\":\"" NOCLOCK_VERSION "\",\"app\":\"noclock_fw\",");
+	run_dwell_phase(ctx);
+	noclock_forensics_t foren;
+	memset(&foren, 0, sizeof(foren));
+	const uint64_t t_boot = sdr_cycles64();
+	lte_anchor_t anc;
+	memset(&anc, 0, sizeof(anc));
+	for (int i = 0; i < 5; i++) {
+		if (watcher_trial_deadline_reached(trial)) break;
+		lte_anchor_t *nr_anchor = g_forensics_f[i] == g_forensics_f[0] ? &anc : NULL;
+		measure_lte_band(ctx, g_forensics_f[i], t_boot, &foren.bands[foren.n_bands++], nr_anchor);
+	}
+	if (!watcher_trial_deadline_reached(trial)) {
+		measure_nr_band(ctx, 2120000U, 450000.0f, &anc, t_boot,
+				&foren.bands[foren.n_bands++]);
+	}
+	noclock_forensics_finalize(&foren);
+	char json[4096];
+	if (noclock_format_forensics_json(&foren, json, (int)sizeof(json)) >= 0) {
+		sdr_console_printf("NOCLOCK_FORENSICS_JSON=%s\n", json);
+		jcat(ctx, ",\"forensics\":");
+		jcat(ctx, json);
+	}
+	jcat(ctx, "}\n");
+	sdr_console_printf("[NOCLOCK] DONE\n");
+	char sum[256];
+	(void)snprintf(sum, sizeof(sum),
+		       "{\"app\":\"noclock_fw\",\"v\":\"" NOCLOCK_VERSION "\",\"seq\":%lu,\"ok\":true,\"bands\":%d,\"reason\":\"done\"}",
+		       (unsigned long)trial->seq, foren.n_bands);
+	watcher_trial_finish(trial, "noclock_fw", "noclock", ctx->full_json, sum);
 }
 #endif
+
+static bool alloc_ctx(app_ctx_t *ctx)
+{
+	memset(ctx, 0, sizeof(*ctx));
+	ctx->ws = (noclock_ws_t *)psram_calloc(1U, sizeof(*ctx->ws));
+	ctx->words = (uint32_t *)psram_calloc(ESP_SDR_RX_SPAN_MAX, sizeof(uint32_t));
+	ctx->iq40 = (int16_t *)psram_calloc(ESP_SDR_RX_SPAN_MAX * 2U, sizeof(int16_t));
+	ctx->bx = (double *)psram_calloc(APP_BAND_SLOTS, sizeof(double));
+	ctx->byrf = (double *)psram_calloc(APP_BAND_SLOTS, sizeof(double));
+	ctx->bv = (uint8_t *)psram_calloc(APP_BAND_SLOTS, sizeof(uint8_t));
+#if defined(SDR_BOARD_WATCHER) && SDR_BOARD_WATCHER
+	ctx->full_json = (char *)psram_calloc(APP_FULL_JSON_SZ, sizeof(char));
+	if (!ctx->full_json) return false;
+#endif
+	return ctx->ws && ctx->words && ctx->iq40 && ctx->bx && ctx->byrf && ctx->bv;
+}
 
 void app_main(void)
 {
 #if defined(SDR_ENABLE_TX) && SDR_ENABLE_TX
-    sdr_tx_banner();
+	softsim_gate_t gate = { 0 };
+	printf("[SDR-TX] SoftSIM-gated RX/TX variant enabled (unarmed rc=%d; load 130-hex TLV to arm)\n",
+	       softsim_gate_require_tx(&gate));
 #endif
-
+#if defined(SDR_BOARD_WATCHER) && SDR_BOARD_WATCHER
+	wt_ctx_t trial;
+	if (!watcher_trial_preflight(&trial)) return;
+#else
 	esp_err_t err = nvs_flash_init();
 	if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
 		(void)nvs_flash_erase();
 		(void)nvs_flash_init();
 	}
+#endif
 	sdr_os_init();
-	if (esp_sdr_init() != 0) { sdr_console_printf("[NOCLOCK] esp_sdr_init failed\n"); return; }
+	if (esp_sdr_init() != 0) {
+		sdr_console_printf("[NOCLOCK] esp_sdr_init failed\n");
+#if defined(SDR_BOARD_WATCHER) && SDR_BOARD_WATCHER
+		watcher_trial_finish(&trial, "noclock_fw", "noclock", NULL,
+				     "{\"app\":\"noclock_fw\",\"ok\":false,\"reason\":\"sdr_init\"}");
+#endif
+		return;
+	}
 	app_ctx_t ctx;
-	ctx.ws = (noclock_ws_t *)psram_calloc(1U, sizeof(*ctx.ws));
-	ctx.words = (uint32_t *)psram_calloc(ESP_SDR_RX_SPAN_MAX, sizeof(uint32_t));
-	ctx.iq40 = (int16_t *)psram_calloc(ESP_SDR_RX_SPAN_MAX * 2U, sizeof(int16_t));
-	ctx.bx = (double *)psram_calloc(APP_BAND_SLOTS, sizeof(double));
-	ctx.byrf = (double *)psram_calloc(APP_BAND_SLOTS, sizeof(double));
-	ctx.bv = (uint8_t *)psram_calloc(APP_BAND_SLOTS, sizeof(uint8_t));
-	if (!ctx.ws || !ctx.words || !ctx.iq40 || !ctx.bx || !ctx.byrf || !ctx.bv) {
-		sdr_console_printf("[NOCLOCK] OOM\n"); return;
+	if (!alloc_ctx(&ctx)) {
+		sdr_console_printf("[NOCLOCK] OOM\n");
+#if defined(SDR_BOARD_WATCHER) && SDR_BOARD_WATCHER
+		watcher_trial_finish(&trial, "noclock_fw", "noclock", NULL,
+				     "{\"app\":\"noclock_fw\",\"ok\":false,\"reason\":\"oom\"}");
+#endif
+		return;
 	}
 	noclock_ws_init(ctx.ws);
 	vTaskDelay(pdMS_TO_TICKS(200));
 	sdr_console_printf("[NOCLOCK] v" NOCLOCK_VERSION " receive-only cellular clock instrument ready\n");
+#if defined(SDR_BOARD_WATCHER) && SDR_BOARD_WATCHER
+	watcher_run_noclock(&ctx, &trial);
+#else
 	run_dwell_phase(&ctx);
 	noclock_forensics_t foren;
 	memset(&foren, 0, sizeof(foren));
@@ -532,4 +598,5 @@ void app_main(void)
 		sdr_console_printf("[NOCLOCK] FORENSICS_JSON_ERROR\n");
 	}
 	sdr_console_printf("[NOCLOCK] DONE\n");
+#endif
 }

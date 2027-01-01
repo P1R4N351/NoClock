@@ -12,7 +12,7 @@ extern "C" {
 #endif
 
 #define NOCLOCK_RX_ONLY   1
-#define NOCLOCK_VERSION   "1.0.1"
+#define NOCLOCK_VERSION   "1.2.0"
 #define NOCLOCK_MAX_PTS   1200
 #define NOCLOCK_MAX_TAUS  10
 #define NOCLOCK_MAX_BANDS 8

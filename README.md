@@ -101,7 +101,7 @@ Binary layout (`firmware/build/flash_args`): `0x0` `bootloader.bin`, `0x8000` `p
 - **Default build (`-DSDR_ENABLE_TX=OFF`):** 100% receive-only, enforced post-link by `no_tx.cmake` (`0` `esp_sdr_tx_*` / `esp_sdr_dac_*` symbols).
 - **Opt-in `RX/TX` build (`-DSDR_ENABLE_TX=ON`):** Links `noclock_twoway.{h,c}` and `softsim_gate.{h,c}` (`0 B` static `.data/.bss`, zero compiled-in credentials). All TX operations **fail closed with `-EACCES`** until a valid 130-hex Onomondo/NoModem SoftSIM TLV is loaded into volatile RAM at runtime (e.g., via [`sim2softsim`](https://github.com/P1R4N351/sim2softsim) `uart_load.py`).
 - **Capability:** Removes one-way propagation delay via PRACH→RAR Timing Advance (`78.070946 m/TA`, `520.83 ns` RTT), closed-loop `TA MAC CE` updates, and NVS crystal drift persistence (`Δ=±500 ppb`).
-- **Measured indoor bench benchmarks (SenseCAP Watcher, ESP32-S3, 8 MB Octal PSRAM, Band 2 / n25 `PCI 156`, `PLMN 302-720`):**
+- **Measured indoor bench benchmarks (SenseCAP Watcher, ESP32-S3, 8 MB Octal PSRAM, Band 2 / n25 `PCI 156`):**
   - 4G LTE B2 (`1937.5 / 1857.5 MHz`): `rar_ta=23–24` (`1,795.6–1,873.7 m`), `0 -> -3646 -> -2460 ppb` (`49–53 °C`), `cal=-4..+9` (`lr=0`), `rar_us=14.30–14.98 ms`, `enc_us=3.07–3.22 ms`, `4/5` `ph=1, ul=1` (`snr=8.7–13.9 dB`). Honest null: `got_ip=false` (`rar_us` alone exceeds `k=1` `13.0 ms` and `k=0` `5.0 ms` budgets).
   - 5G NR n25 (`1975.450 / 1890.320 MHz`): `3/3` SIB1 (`101 B`, CRC `62c6008e`), `3/3` Octal-PSRAM PRACH TX (`gain=12, 15, 17`, `err=0`). Honest null: `rc=-116` (no NR RAR in `ra_win=10`).
 
@@ -114,4 +114,47 @@ idf.py -C firmware -B build-rx -DIDF_TARGET=esp32s3 build
 
 # Opt-in SoftSIM-gated RX/TX firmware
 idf.py -C firmware -B build-tx -DIDF_TARGET=esp32s3 -DSDR_ENABLE_TX=ON build
+```
+
+---
+
+## v1.2.0 — Live Cellular Two-Way Time Transfer (TWTT) & Active RF-PA Perturbation
+
+Adds a pure C11, NASA Power-of-Ten (`<=60` lines/fn, zero `while`, zero heap, `0 B` static `.data/.bss`) **sub-quantum Bernoulli probit TWTT MLE** (`noclock_twoway_vernier_fit`, fail-closed `-EACCES` when unarmed) and **pre/post-TX dwell comparator** (`noclock_twoway_compare_dwells`), plus SenseCAP Watcher `ota_2` dual-variant builds (`SDR_BOARD=sensecap-watcher`, `SDR_ENABLE_TX=OFF|ON`).
+
+### Live Site B 3-Phase TWTT Run (`data/noclock_v1.2.0_watcher_twtt.json`)
+
+Captured on indoor Z-Lab `SenseCAP Watcher` (`seq=100`, `1937.5 MHz`, `PCI 156`, `75 PRB`, `2-port` FDD, bare PCB antenna, `frozen_ppb=-2251`, `p1_lo_res = p3_lo_res = -546 Hz`, `watcher_returned=true`, `cb_tripped=false`, `8,778 B` lossless SD JSON, zero Msg3/RNTI/PLMN):
+
+| Phase | Duration / Probes | Yield / Hits | SINR (dB) | `y_time` / `y_rf` (ppb) | KF `innov_rms` | `drift` (ppb/s) | Min `TDEV` (ns) | Min `HDEV` | Die Temp (°C) |
+|---|---|---:|---:|---|---:|---:|---:|---:|---:|
+| 1. Pre-TX passive RX | `30.0 s` (`300` slots) | `208/300` (`69.3%`) | `12.39` | `-2429.56` / `-2424.27` | `7.26 ns` | `-4.88` | **`1.35`** | `2.11e-09` | `46.62 → 50.13` |
+| 2. Active `+12 dBm` PRACH TWTT | `36.15 s` (`68` probes) | **`67/68` (`98.5%`)** | — | Bridge: **`-2473.75`** (`68.33 s`) | — | — | — | — | `50.13 → 49.69` |
+| 3. Post-TX recovery RX | `30.0 s` (`300` slots) | `253/300` (`84.3%`) | `13.05` | `-2569.86` / `-2567.85` | **`4.63 ns`** | `-3.33` | **`1.11`** | **`1.61e-09`** | `49.69 → 50.57` |
+
+- **Sub-quantum TWTT fit (`TA=22..25`, `3` transitions):** `μ_TA = 23.475 ± 0.054`, **`τ_prop = 6113.35 ± 14.09 ns`** (**`433.8×`** reduction vs passive uncorrected propagation delay), **`R = 1832.74 ± 4.22 m`** (**`18.48×`** super-resolution vs `78.07 m` TA quantum; agrees with `NoEcho v1.1.0` `1830.04 ± 3.63 m` within `0.48 σ`), correlator jitter `σ_τ = 179.53 ± 28.08 ns`, free slope ratio `1.079×` theoretical `0.008 TA/cycle`, deviance `G² = 78.47`.
+- **Combined TWTT statistical epoch uncertainty (ex. fixed `δ_HW`):** **`14.14 ns`** (`hypot(14.09, 1.11)`) — **`432.5×`** below passive propagation bias (`6113.4 ns`) and **`9.2×`** below the integer-TA half-quantum (`130.2 ns`).
+- **9.9 s post-TX live holdover:** raw undisciplined `-25,768.5 ns`, 2-state KF `-124.7 ns` (`53.0 ns` RMS), **3-state KF `+61.8 ns` (`32.8 ns` RMS — `417×` lower than raw)**.
+- **Thermal perturbation finding:** low-duty-cycle `450 ms`-spaced PRACH bursts allowed the die to **cool by `0.44 °C`** (`50.13 → 49.69 °C`) between continuous `40 MS/s` RX DMA dwells; across the `38 s` TX window, fractional frequency shifted smoothly from `y_end = -2500.45` to `y_start = -2519.92 ppb` (`Δy_shock = -19.47 ppb`, `Δdrift = +1.54 ppb/s`) with exact `lo_res` parity (`-546 Hz`).
+
+![NoClock v1.2.0 Live Cellular TWTT](docs/fig_noclock_twtt.png)
+
+### Candid Scientific Disclosure
+
+- **Uncalibrated UE hardware group delay (`δ_HW`):** One-way propagation delay derived from `RAR TA` includes any constant uncalibrated analog/digital TX+RX group delay inside the ESP32-S3 and base station. Consequently, `14.14 ns` is the **statistical epoch uncertainty** (propagation-delay SE combined in quadrature with post-TX `TDEV` floor), **not** absolute UTC accuracy without a one-time cabled `δ_HW` calibration.
+
+### SenseCAP Watcher `v1.2.0` Dual Firmware Builds (`IDF v6.1.1`)
+
+| Variant | Build Path | Size (B) | SHA-256 | TX Gate |
+|---|---|---:|---|---|
+| `RX-only` (default) | `firmware/build_rx_watcher/noclock_fw.bin` | `455,824` | `cd6ece55a7d292d71722447176eeac517fb55d9a314298475d21c40931fc4aae` | `no_tx.cmake` PASS |
+| `RX/TX` (opt-in) | `firmware/build_rxtx_watcher/noclock_fw.bin` | `456,080` | `c10d82d8fc6d61040953b59ea2855ea9890a193e206c14e573a755a77914e4b9` | `softsim_gate` fail-closed |
+
+```sh
+# Host verification (-O2 + ASan/UBSan + P10 + 0 B static .data/.bss + Python cross-check)
+make clean && make check && make tx_test
+
+# SenseCAP Watcher dual builds
+cd firmware && idf.py -B build_rx_watcher -DSDR_BOARD=sensecap-watcher set-target esp32s3 build
+cd firmware && idf.py -B build_rxtx_watcher -DSDR_BOARD=sensecap-watcher -DSDR_ENABLE_TX=ON set-target esp32s3 build
 ```
